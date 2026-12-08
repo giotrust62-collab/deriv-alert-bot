@@ -1,0 +1,7 @@
+state.enc
+state.enc.tmp
+.env
+__pycache__/
+*.pyc
+venv/
+.venv/
