@@ -43,7 +43,10 @@ OWNER_IDS = {
     int(x) for x in re.split(r"[,\s]+", os.environ.get("OWNER_IDS", "")) if x.strip().isdigit()
 }
 
-DERIV_WS_URL = f"wss://ws.derivws.com/websockets/v3?app_id={DERIV_APP_ID}"
+DERIV_WS_URLS = [  # main host first, Deriv's older host as a fallback
+    f"wss://ws.derivws.com/websockets/v3?app_id={DERIV_APP_ID}",
+    f"wss://ws.binaryws.com/websockets/v3?app_id={DERIV_APP_ID}",
+]
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}/"
 
 MAX_ALERTS = 100
@@ -119,6 +122,7 @@ def new_state() -> dict:
         "next_id": 1,
         "commands_hash": "",
         "tz": DEFAULT_TZ,
+        "pending": {},
         "alerts": [],
         "schedules": [],
         "symbols": {"fetched": 0, "list": {}},
@@ -206,9 +210,32 @@ class Deriv:
         self.req_id = 0
         self.price_cache = {}
 
+    def _open(self):
+        last_error = None
+        for attempt in range(2):
+            for url in DERIV_WS_URLS:
+                try:
+                    return ws_connect(url, open_timeout=20, close_timeout=5)
+                except Exception as e:
+                    last_error = e
+                    log.warning("Deriv connection to %s failed (%s: %s)",
+                                url.split("/")[2], type(e).__name__, e)
+            time.sleep(3)
+        raise DerivError(f"Could not connect to Deriv: {type(last_error).__name__}")
+
     def _call(self, payload: dict) -> dict:
+        try:
+            return self._call_once(payload)
+        except (DerivError, ValueError):
+            raise
+        except Exception as e:  # dropped connection: reconnect once and retry
+            log.warning("Deriv connection lost (%s), reconnecting", type(e).__name__)
+            self.close()
+            return self._call_once(payload)
+
+    def _call_once(self, payload: dict) -> dict:
         if self.ws is None:
-            self.ws = ws_connect(DERIV_WS_URL, open_timeout=20, close_timeout=5)
+            self.ws = self._open()
         self.req_id += 1
         payload = dict(payload, req_id=self.req_id)
         self.ws.send(json.dumps(payload))
@@ -376,16 +403,38 @@ class Bot:
                     log_exception("command")
                     send(uid, "❌ Something went wrong with that command. Please try again.")
 
+    # Commands tapped from the menu arrive without details, so the bot asks for
+    # them and treats the next plain message as the rest of the command.
+    FOLLOW_UPS = {
+        "setalert": "Send the symbol and target price, for example:\n<code>R_100 1500</code>\n"
+                    "(you can add above or below at the end)",
+        "price": "Send one or more symbols, for example:\n<code>R_100 R_25</code>",
+        "every": "Send the symbol and minutes between updates, for example:\n<code>R_100 30</code>",
+        "daily": "Send the symbol and time of day, for example:\n<code>R_100 08:00</code>",
+        "cancelalert": "Send the alert number from /myalerts, or <code>all</code>",
+        "unschedule": "Send the update number from /schedules, or <code>all</code>",
+    }
+
     def handle(self, uid: int, text: str):
         text = text.strip()
+        pending = self.state.setdefault("pending", {})
         if not text.startswith("/"):
-            send(uid, "Send /help to see what I can do.")
+            cmd = pending.pop(str(uid), None)
+            if cmd:
+                getattr(self, f"cmd_{cmd}")(uid, text.split())
+            else:
+                send(uid, "Send /help to see what I can do.")
             return
+        pending.pop(str(uid), None)
         parts = text.split()
         cmd = parts[0][1:].split("@")[0].lower()
         handler = getattr(self, f"cmd_{cmd}", None)
         if handler is None:
             send(uid, "Unknown command. Type / to see the menu, or send /help.")
+            return
+        if not parts[1:] and cmd in self.FOLLOW_UPS:
+            pending[str(uid)] = cmd
+            send(uid, self.FOLLOW_UPS[cmd])
             return
         handler(uid, parts[1:])
 
